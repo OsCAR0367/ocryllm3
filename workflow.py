@@ -26,7 +26,7 @@ class DocumentProcessingWorkflow:
         workflow.add_node("classify_graphics", self.classify_graphics)
         workflow.add_node("consolidate_results", self.consolidate_results)
         
-        # Punto de entrada
+        # Punto de entrada resumen en pdf, texto en postcast
         workflow.set_entry_point("convert_to_images")
         
         # Flujo condicional según el método
@@ -43,15 +43,22 @@ class DocumentProcessingWorkflow:
         # Desde Mistral OCR
         workflow.add_conditional_edges(
             "process_mistral_ocr",
-            lambda state: "gemini" if state.method == "ambos" else "consolidate",
+            lambda state: "gemini" if state.method == "ambos" else "classify",
             {
                 "gemini": "process_gemini_vision",
-                "consolidate": "classify_graphics" 
+                "classify": "classify_graphics" 
             }
         )
         
-        # Desde Gemini Vision
-        workflow.add_edge("process_gemini_vision", "classify_graphics")
+        # Desde Gemini
+        workflow.add_conditional_edges(
+            "process_gemini_vision",
+            lambda state: "classify" if state.method == "ambos" else "consolidate",
+            {
+                "classify": "classify_graphics",
+                "consolidate": "consolidate_results"
+            }
+        )
         
         # Final
         workflow.add_edge("classify_graphics", "consolidate_results")
@@ -65,7 +72,7 @@ class DocumentProcessingWorkflow:
     
     async def convert_to_images(self, state: ProcessingState) -> ProcessingState:
         """Nodo 1: Convierte el archivo a imágenes"""
-        print("📄 [NODO 1] Convirtiendo archivo a imágenes...")
+        print("[NODO 1] Convirtiendo archivo a imágenes...")
         
         try:
             file_ext = state.file_path.split('.')[-1].lower()
@@ -108,7 +115,7 @@ class DocumentProcessingWorkflow:
                 state.image_paths
             )
             state.analysis_text = text
-            state.raw_graphics.extend(graphics)
+            state.classified_graphics.extend(graphics)
         except Exception as e:
             error_msg = f"Error en Gemini Vision: {str(e)}"
             print(f"❌ {error_msg}")
@@ -122,10 +129,9 @@ class DocumentProcessingWorkflow:
         
         try:
             classified = await self.ai_service.classify_graphics(
-                raw_graphics_list=state.raw_graphics,
-                image_paths=state.image_paths     
-            )
-            state.classified_graphics = classified
+                state.raw_graphics
+            )   
+            state.classified_graphics.extend(classified)
         except Exception as e:
             error_msg = f"Error en clasificación: {str(e)}"
             print(f"❌ {error_msg}")

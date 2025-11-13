@@ -6,6 +6,7 @@ from PIL import Image
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain.prompts import ChatPromptTemplate
 from langchain.output_parsers import PydanticOutputParser
+from langchain.schema.messages import HumanMessage
 from mistralai import Mistral
 import google.generativeai as genai
 from models import GraphicClassification, GraphicInfo, UnknownInfo
@@ -47,7 +48,7 @@ class AIServices:
                 "error": str(e)
             }
     
-    
+    #httpsx httpcore
     def _process_image_mistral_sync(self, image_path: str, page_num: int) -> Dict:
         """Procesamiento síncrono de Mistral OCR"""
         with open(image_path, "rb") as img_file:
@@ -104,39 +105,71 @@ class AIServices:
     async def analyze_single_image_gemini(self, image_path: str, page_num: int) -> tuple[str, bool, int]:
         """
         Analiza una imagen con Gemini Vision (100% Asíncrono)
+        y extrae TANTO el análisis en markdown COMO los gráficos estructurados.
         """
         try:
-            
-            img = Image.open(image_path)
-            prompt = f"""--- INSTRUCCIONES ---
+            # 1. Preparamos el parser y las instrucciones
+            parser = PydanticOutputParser(pydantic_object=GraphicClassification)
+            format_instructions = parser.get_format_instructions()
+
+            # 2. Preparamos el prompt
+            prompt_text = f"""--- INSTRUCCIONES ---
             1. Analiza la página {page_num} y describe su contenido clave en formato Markdown.
-            2. Busca gráficos, tablas o diagramas.
+            2. Busca gráficos, tablas o diagramas. Para cada uno, extrae TANTOS DATOS COMO SEA POSIBLE (títulos, ejes, leyenda y los valores numéricos de las barras/líneas).
             3. Responde EXACTAMENTE en este formato:
 
             <analysis_markdown>
-            [análisis completo en Markdown]
+            [Aquí va tu análisis completo en Markdown de la página]
             </analysis_markdown>
 
             <graphics_json>
-            [
-            {{"type": "tipo de gráfico", "description": "descripción breve"}},
-            {{"type": "tabla", "description": "descripción breve"}}
-            ]
+            {format_instructions}
             </graphics_json>
-
-            Si no hay gráficos, devuelve lista vacía [].
             """
-            response = await self.gemini_vision_model.generate_content_async([prompt, img])
             
-            return (response.text, True, page_num)
+            # 3. Preparamos la imagen
+            with Image.open(image_path) as img:
+                with open(image_path, "rb") as image_file:
+                    image_data = base64.b64encode(image_file.read()).decode("utf-8")
+                    # Corregir formato de imagen
+                    img_format = img.format.lower()
+                    if img_format == "jpeg":
+                        img_format = "image/jpeg"
+                    elif img_format == "png":
+                        img_format = "image/png"
+                    else:
+                        img_format = f"image/{img_format}"
+                        
+                    image_url = f"data:{img_format};base64,{image_data}"
+
+            # 4. Creamos el mensaje multimodal para LangChain
+            msg = HumanMessage(
+                content=[
+                    {"type": "text", "text": prompt_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_url},
+                    },
+                ]
+            )
+
+            # 5. Llamamos al LLM (el 'chat' ahora ve la imagen)
+            response = await self.gemini_chat.ainvoke([msg])
+            
+            # 6. Devolvemos el texto crudo para que el orquestador lo parsee
+            return (response.content, True, page_num)
         
         except Exception as e:
             print(f"Error en Gemini para {image_path}: {e}")
             return (f"Error: {e}", False, page_num)
 
 
-    async def analyze_with_gemini_vision(self, image_paths: List[str]) -> tuple[str, List[Dict]]:
-        """Orquestador asíncrono de Gemini Vision"""
+    # --- 2. SEGUNDA FUNCIÓN REEMPLAZADA ---
+    async def analyze_with_gemini_vision(self, image_paths: List[str]) -> tuple[str, List[GraphicInfo]]:
+        """
+        Orquestador asíncrono de Gemini Vision.
+        Ahora también parsea el JSON estructurado.
+        """
         print(f"🔄 Analizando {len(image_paths)} páginas con Gemini Vision...")
         
         tasks = [
@@ -146,7 +179,10 @@ class AIServices:
         results = await asyncio.gather(*tasks)
                 
         all_analysis = []
-        all_graphics = []
+        all_graphics = [] 
+        
+        # 1. Definimos el parser aquí para validar
+        parser = PydanticOutputParser(pydantic_object=GraphicClassification)
         
         for raw_text, success, page_num in results:
             if not success:
@@ -154,96 +190,56 @@ class AIServices:
                 continue
             
             try:
+                # 2. Extraemos el Markdown
                 md_part = raw_text.split('<analysis_markdown>')[1].split('</analysis_markdown>')[0].strip()
                 all_analysis.append(f"\n\n## Página {page_num} (Análisis Gemini)\n\n{md_part}")
 
+                # 3. Extraemos y PARSEAMOS el JSON
                 json_part = raw_text.split('<graphics_json>')[1].split('</graphics_json>')[0].strip()
-                graphics_on_page = json.loads(json_part)
                 
-                for graphic in graphics_on_page:
-                    graphic['page'] = page_num
+                # Usamos el parser de Pydantic para validar
+                parsed_data: GraphicClassification = parser.parse(json_part)
+                
+                # Asignamos el número de página a los gráficos validados
+                for graphic in parsed_data.graphics:
+                    graphic.page = page_num
                     all_graphics.append(graphic)
+                    
             except Exception as e:
-                print(f" Error parseando P{page_num}: {e}")
-                all_analysis.append(f"\n\n## Página {page_num}\n\nError al parsear.")
+                print(f"❌ Error parseando P{page_num} (Gemini): {e}")
+                all_analysis.append(f"\n\n## Página {page_num}\n\nError al parsear la respuesta estructurada.")
         
         combined_analysis = "\n".join(all_analysis)
-        print(f" Análisis completo. {len(all_graphics)} gráficos encontrados.")
+        print(f"✅ Análisis completo. {len(all_graphics)} gráficos estructurados encontrados.")
         
+        # 4. Devolvemos los datos estructurados (¡ya no son dicts!)
         return combined_analysis, all_graphics
-    
 
 
-    async def classify_graphics(self, graphics: List[Dict]) -> List[GraphicInfo]:
-        """Clasifica gráficos en: bar_chart, line_chart, text usando LangChain"""
-        if not graphics:
+    # --- 3. TERCERA FUNCIÓN REEMPLAZADA ---
+    async def classify_graphics(self, raw_graphics_list: List[Dict]) -> List[GraphicInfo]:
+        """
+        formatea los datos de MISTRAL (solo IDs) como 'UnknownInfo'.
+        YA NO LLAMA A NINGÚN LLM.
+        """
+        if not raw_graphics_list:
             return []
         
-        print(f" Clasificando {len(graphics)} gráficos...")
+        print(f"🏷️ [NODO 4] Formateando {len(raw_graphics_list)} gráficos de Mistral...")
         
-        is_gemini_data = any(g.get("description") is not None for g in graphics if g)
-
-        if is_gemini_data:
-            print("    Detectados datos de Gemini Vision. Usando LLM para clasificar y extraer...")
-            parser = PydanticOutputParser(pydantic_object=GraphicClassification)
-            
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", """Eres un experto en análisis de documentos.
-                Tu tarea es analizar la siguiente lista de descripciones de gráficos.
-                Para CADA gráfico, elige el tipo de estructura de datos MÁS APROPIADO:
-                - bar_chart: Gráfico de barras
-                - line_chart: Gráfico lineal
-                - text: Bloque de texto
-                - table: Tabla
-                - unknown: No identificado
-
-                Intenta extraer los datos clave (como 'data', 'headers', 'rows', 'title', 'legend', 'source') 
-                si la descripción o el contexto lo permiten. Si no, deja los campos de datos vacíos.
-                Genera una descripción mejorada para cada gráfico.
-                
-                {format_instructions}"""),
-                ("human", """Clasifica y extrae datos de estos gráficos:
-                {graphics_list}
-
-                Para cada uno, asigna el tipo correcto y genera una descripción mejorada.""")
-            ])
-            
-            chain = prompt | self.gemini_chat | parser
-            graphics_str = json.dumps(graphics, indent=2, ensure_ascii=False)
-            
-            try:
-                result = await chain.ainvoke({
-                    "graphics_list": graphics_str,
-                    "format_instructions": parser.get_format_instructions()
-                })
-                print(f"✅ Clasificación LLM completa: {len(result.graphics)} gráficos.")
-                return result.graphics
-            except Exception as e:
-                print(f" Error en clasificación LLM: {e}")
-                
-                return [
+        mistral_graphics = []
+        for g in raw_graphics_list:
+            # (esto evita procesar dos veces en modo 'ambos')
+            if g.get("description") is None:
+                mistral_graphics.append(
                     UnknownInfo(
                         page=g.get('page', 0),
-                        description=g.get('description', 'Error en clasificación LLM'),
+                        description="Gráfico detectado por OCR (tipo no analizado)",
                         id=g.get('id')
-                    ) for g in graphics
-                ]
-        
-        else:
-
-            print("    Detectados datos de Mistral OCR (solo IDs). Formateando como 'UnknownInfo'...")
-            mistral_graphics = []
-            for g in graphics:
-                if g.get("description") is None:
-                    mistral_graphics.append(
-                        UnknownInfo(
-                            page=g.get('page', 0),
-                            description="Gráfico detectado por OCR (tipo no analizado)",
-                            id=g.get('id')
-                        )
                     )
-            print(f" Formateo de Mistral completo: {len(mistral_graphics)} gráficos.")
-            return mistral_graphics
+                )
+        print(f" Formateo de Mistral completo: {len(mistral_graphics)} gráficos.")
+        return mistral_graphics
     
     async def generate_metadata(self, text: str, filename: str) -> tuple[str, str]:
         """Genera título y resumen usando LangChain"""
