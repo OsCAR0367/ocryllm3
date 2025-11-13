@@ -3,41 +3,24 @@ import json
 import asyncio
 from typing import List, Dict
 from PIL import Image
-
-from langchain_mistralai import ChatMistralAI
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain.prompts import ChatPromptTemplate
 from langchain.output_parsers import PydanticOutputParser
-from pydantic import BaseModel, Field
-
 from mistralai import Mistral
 import google.generativeai as genai
-
-from models import GraphicInfo
-
-
-class GraphicClassification(BaseModel):
-    """Modelo para clasificación de gráficos"""
-    graphics: List[GraphicInfo] = Field(description="Lista de gráficos clasificados")
-
+from models import GraphicClassification, GraphicInfo, UnknownInfo
 
 class AIServices:
     """Servicios de IA usando LangChain para conexión con modelos"""
     
     def __init__(self, mistral_api_key: str, gemini_api_key: str):
-        # Clientes nativos para OCR y Vision
+        # Clientes nativos para OCR y gemini
         self.mistral_client = Mistral(api_key=mistral_api_key)
         genai.configure(api_key=gemini_api_key)
         self.gemini_vision_model = genai.GenerativeModel("gemini-2.5-flash-lite")
         
-        # LangChain para clasificación y análisis
-        self.mistral_chat = ChatMistralAI(
-            model="mistral-large-latest",
-            mistral_api_key=mistral_api_key,
-            temperature=0
-        )
         self.gemini_chat = ChatGoogleGenerativeAI(
-            model="gemini-2.5-flash",
+            model="gemini-2.5-flash-lite",
             google_api_key=gemini_api_key,
             temperature=0
         )
@@ -63,6 +46,7 @@ class AIServices:
                 "success": False,
                 "error": str(e)
             }
+    
     
     def _process_image_mistral_sync(self, image_path: str, page_num: int) -> Dict:
         """Procesamiento síncrono de Mistral OCR"""
@@ -97,7 +81,7 @@ class AIServices:
     
     async def extract_with_mistral_ocr(self, image_paths: List[str]) -> tuple[str, List[Dict]]:
         """Orquestador asíncrono de Mistral OCR"""
-        print(f"🔄 Procesando {len(image_paths)} páginas con Mistral OCR...")
+        print(f" Procesando {len(image_paths)} páginas con Mistral OCR...")
         
         tasks = [
             self.process_single_image_mistral(img_path, i+1) 
@@ -118,44 +102,39 @@ class AIServices:
         return combined_text, all_graphics
     
     async def analyze_single_image_gemini(self, image_path: str, page_num: int) -> tuple[str, bool, int]:
-        """Analiza una imagen con Gemini Vision"""
+        """
+        Analiza una imagen con Gemini Vision (100% Asíncrono)
+        """
         try:
-            loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                self._analyze_image_gemini_sync,
-                image_path,
-                page_num
-            )
-            return result
+            
+            img = Image.open(image_path)
+            prompt = f"""--- INSTRUCCIONES ---
+            1. Analiza la página {page_num} y describe su contenido clave en formato Markdown.
+            2. Busca gráficos, tablas o diagramas.
+            3. Responde EXACTAMENTE en este formato:
+
+            <analysis_markdown>
+            [análisis completo en Markdown]
+            </analysis_markdown>
+
+            <graphics_json>
+            [
+            {{"type": "tipo de gráfico", "description": "descripción breve"}},
+            {{"type": "tabla", "description": "descripción breve"}}
+            ]
+            </graphics_json>
+
+            Si no hay gráficos, devuelve lista vacía [].
+            """
+            response = await self.gemini_vision_model.generate_content_async([prompt, img])
+            
+            return (response.text, True, page_num)
+        
         except Exception as e:
             print(f"Error en Gemini para {image_path}: {e}")
             return (f"Error: {e}", False, page_num)
-    
-    def _analyze_image_gemini_sync(self, image_path: str, page_num: int) -> tuple[str, bool, int]:
-        """Análisis síncrono con Gemini"""
-        img = Image.open(image_path)
-        prompt = f"""--- INSTRUCCIONES ---
-1. Analiza la página {page_num} y describe su contenido clave en formato Markdown.
-2. Busca gráficos, tablas o diagramas.
-3. Responde EXACTAMENTE en este formato:
 
-<analysis_markdown>
-[análisis completo en Markdown]
-</analysis_markdown>
 
-<graphics_json>
-[
-  {{"type": "tipo de gráfico", "description": "descripción breve"}},
-  {{"type": "tabla", "description": "descripción breve"}}
-]
-</graphics_json>
-
-Si no hay gráficos, devuelve lista vacía [].
-"""
-        response = self.gemini_vision_model.generate_content([prompt, img])
-        return (response.text, True, page_num)
-    
     async def analyze_with_gemini_vision(self, image_paths: List[str]) -> tuple[str, List[Dict]]:
         """Orquestador asíncrono de Gemini Vision"""
         print(f"🔄 Analizando {len(image_paths)} páginas con Gemini Vision...")
@@ -165,7 +144,7 @@ Si no hay gráficos, devuelve lista vacía [].
             for i, img_path in enumerate(image_paths)
         ]
         results = await asyncio.gather(*tasks)
-        
+                
         all_analysis = []
         all_graphics = []
         
@@ -185,83 +164,105 @@ Si no hay gráficos, devuelve lista vacía [].
                     graphic['page'] = page_num
                     all_graphics.append(graphic)
             except Exception as e:
-                print(f"❌ Error parseando P{page_num}: {e}")
+                print(f" Error parseando P{page_num}: {e}")
                 all_analysis.append(f"\n\n## Página {page_num}\n\nError al parsear.")
         
         combined_analysis = "\n".join(all_analysis)
-        print(f"✅ Análisis completo. {len(all_graphics)} gráficos encontrados.")
+        print(f" Análisis completo. {len(all_graphics)} gráficos encontrados.")
         
         return combined_analysis, all_graphics
     
+
+
     async def classify_graphics(self, graphics: List[Dict]) -> List[GraphicInfo]:
         """Clasifica gráficos en: bar_chart, line_chart, text usando LangChain"""
         if not graphics:
             return []
         
-        print(f"🔄 Clasificando {len(graphics)} gráficos...")
+        print(f" Clasificando {len(graphics)} gráficos...")
         
-        parser = PydanticOutputParser(pydantic_object=GraphicClassification)
-        
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """Eres un experto en análisis de documentos.
-Tu tarea es clasificar gráficos en estos tipos EXACTOS:
-- bar_chart: Gráfico de barras
-- line_chart: Gráfico lineal
-- text: Bloque de texto
-- table: Tabla
-- unknown: No identificado
+        is_gemini_data = any(g.get("description") is not None for g in graphics if g)
 
-{format_instructions}"""),
-            ("human", """Clasifica estos gráficos:
-{graphics_list}
+        if is_gemini_data:
+            print("    Detectados datos de Gemini Vision. Usando LLM para clasificar y extraer...")
+            parser = PydanticOutputParser(pydantic_object=GraphicClassification)
+            
+            prompt = ChatPromptTemplate.from_messages([
+                ("system", """Eres un experto en análisis de documentos.
+                Tu tarea es analizar la siguiente lista de descripciones de gráficos.
+                Para CADA gráfico, elige el tipo de estructura de datos MÁS APROPIADO:
+                - bar_chart: Gráfico de barras
+                - line_chart: Gráfico lineal
+                - text: Bloque de texto
+                - table: Tabla
+                - unknown: No identificado
 
-Para cada uno, asigna el tipo correcto y genera una descripción mejorada.""")
-        ])
+                Intenta extraer los datos clave (como 'data', 'headers', 'rows', 'title', 'legend', 'source') 
+                si la descripción o el contexto lo permiten. Si no, deja los campos de datos vacíos.
+                Genera una descripción mejorada para cada gráfico.
+                
+                {format_instructions}"""),
+                ("human", """Clasifica y extrae datos de estos gráficos:
+                {graphics_list}
+
+                Para cada uno, asigna el tipo correcto y genera una descripción mejorada.""")
+            ])
+            
+            chain = prompt | self.gemini_chat | parser
+            graphics_str = json.dumps(graphics, indent=2, ensure_ascii=False)
+            
+            try:
+                result = await chain.ainvoke({
+                    "graphics_list": graphics_str,
+                    "format_instructions": parser.get_format_instructions()
+                })
+                print(f"✅ Clasificación LLM completa: {len(result.graphics)} gráficos.")
+                return result.graphics
+            except Exception as e:
+                print(f" Error en clasificación LLM: {e}")
+                
+                return [
+                    UnknownInfo(
+                        page=g.get('page', 0),
+                        description=g.get('description', 'Error en clasificación LLM'),
+                        id=g.get('id')
+                    ) for g in graphics
+                ]
         
-        chain = prompt | self.gemini_chat | parser
-        
-        graphics_str = json.dumps(graphics, indent=2, ensure_ascii=False)
-        
-        try:
-            result = await chain.ainvoke({
-                "graphics_list": graphics_str,
-                "format_instructions": parser.get_format_instructions()
-            })
-            print(f"✅ Clasificación completa: {len(result.graphics)} gráficos.")
-            return result.graphics
-        except Exception as e:
-            print(f"❌ Error en clasificación: {e}")
-            # Fallback: convertir a GraphicInfo básico
-            return [
-                GraphicInfo(
-                    page=g.get('page', 0),
-                    type="unknown",
-                    description=g.get('description', 'Sin descripción'),
-                    id=g.get('id')
-                )
-                for g in graphics
-            ]
+        else:
+
+            print("    Detectados datos de Mistral OCR (solo IDs). Formateando como 'UnknownInfo'...")
+            mistral_graphics = []
+            for g in graphics:
+                if g.get("description") is None:
+                    mistral_graphics.append(
+                        UnknownInfo(
+                            page=g.get('page', 0),
+                            description="Gráfico detectado por OCR (tipo no analizado)",
+                            id=g.get('id')
+                        )
+                    )
+            print(f" Formateo de Mistral completo: {len(mistral_graphics)} gráficos.")
+            return mistral_graphics
     
     async def generate_metadata(self, text: str, filename: str) -> tuple[str, str]:
         """Genera título y resumen usando LangChain"""
         prompt = ChatPromptTemplate.from_messages([
             ("system", "Eres un asistente que genera títulos y resúmenes concisos."),
             ("human", """Basado en el siguiente texto de un documento, genera:
-1. Un título conciso (máximo 10 palabras)
-2. Un resumen breve (2-3 frases)
-
-TEXTO DEL DOCUMENTO:
-{text}
-
-Responde en formato:
-Título: [tu título]
-Resumen: [tu resumen]""")
+            1. Un título conciso (máximo 10 palabras)
+            2. Un resumen breve (2-3 frases)
+            TEXTO DEL DOCUMENTO:
+            {text}
+            Responde en formato:
+            Título: [tu título]
+            Resumen: [tu resumen]""")
         ])
         
         chain = prompt | self.gemini_chat
         
         try:
-            response = await chain.ainvoke({"text": text[:5000]})  # Limitar tokens
+            response = await chain.ainvoke({"text": text[:5000]}) 
             lines = response.content.split('\n')
             title = f"Análisis de {filename}"
             summary = "No se pudo generar resumen."
@@ -274,5 +275,5 @@ Resumen: [tu resumen]""")
             
             return title, summary
         except Exception as e:
-            print(f"❌ Error generando metadata: {e}")
+            print(f" Error generando metadata: {e}")
             return f"Análisis de {filename}", "No se pudo generar resumen."
